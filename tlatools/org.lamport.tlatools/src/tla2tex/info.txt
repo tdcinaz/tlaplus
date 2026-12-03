@@ -358,6 +358,8 @@ directory in which TLATeX is run.
    as TLATeX's Java program files.  You might want to create a new -style
    package to change the way TLATeX formats the specification, or to
    define additional commands for use in `~ ... ~' text in comments.
+   The package can also declare how identifiers and operator
+   applications are typeset; see the last section below.
 
 
 TROUBLE-SHOOTING
@@ -529,6 +531,38 @@ The option "-directives fileName" reads directive lines from fileName
 as well.  Each line of the file is a directive, with or without a
 leading \*, or a blank line.  Use it to share one set of directives
 among several modules.
+
+A style package given with the -style option can declare symbols and
+macros too, so that every spec typeset with it gets them without any
+directives of its own.  TLATeX reads the package file (fileName.sty,
+relative to the directory in which it runs) and accepts two forms:
+
+   % @tlatex: macro Abs/1 \vert #1 \vert
+      A LaTeX comment line holding a directive, written as above.
+
+   \tlatexsymbol{alpha}{\alpha}
+   \tlatexmacro{Integral}{3}{\int_{#2}^{#3} #1 \, dx}
+   \tlatexpreset{greek}
+      LaTeX commands equivalent to the "symbol", "macro" and "preset"
+      directives.  Arguments are matched by braces, so a template may
+      span several lines; TeX comments in it are dropped and line
+      breaks become spaces.  A template may use any command the
+      package defines or loads, for example \lVert from amsmath.
+
+When the package uses these commands, TLATeX defines them to do
+nothing (with \providecommand) just before it loads the package, so
+LaTeX ignores them.  A package that is also loaded by other LaTeX
+documents should start with the same three definitions:
+
+   \providecommand{\tlatexsymbol}[2]{}
+   \providecommand{\tlatexmacro}[3]{}
+   \providecommand{\tlatexpreset}[1]{}
+
+Directives in the -directives file override the package's
+declarations, and directives in the spec override both, without a
+warning.  If TLATeX cannot find the package file (LaTeX may still find
+it, for example on TEXINPUTS), no declarations are read from it; the
+-debug option reports this.
 
 A directive TLATeX does not understand, such as a template that uses #3
 for an operator with 2 arguments, is reported as a warning with its

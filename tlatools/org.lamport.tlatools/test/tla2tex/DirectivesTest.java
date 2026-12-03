@@ -261,4 +261,157 @@ public class DirectivesTest {
         assertEquals(start - 2, TokenizeSpec.pcalStart.line);
         assertEquals(end - 2, TokenizeSpec.pcalEnd.line);
     }
+
+    // --------------------------------------------------------- style template
+
+    private static Directives parseStyle(String... lines) {
+        Directives d = new Directives();
+        d.parseStyle(String.join("\n", lines) + "\n", "house.sty");
+        return d;
+    }
+
+    /** Writes {@code house.sty} into the work directory and returns the -style value for it. */
+    private String writeStyle(String... lines) throws IOException {
+        TLA2TexTestSupport.writeFile(workDir.resolve("house.sty"), String.join("\n", lines) + "\n");
+        return workDir.resolve("house").toString();
+    }
+
+    private String texWithStyle(String spec, String style) throws IOException {
+        TLA2TexTestSupport.resetStatics();
+        Parameters.UserStyleFile = style;
+        return TLA2TexTestSupport.latexWithoutAlignment(spec, workDir);
+    }
+
+    @Test
+    public void styleTemplateDeclaresWithCommentsAndCommands() {
+        Directives d = parseStyle(
+            "\\NeedsTeXFormat{LaTeX2e}",
+            "\\providecommand{\\tlatexmacro}[3]{}   % a definition, not a declaration",
+            "\\let\\tlatexsymbol\\@gobbletwo",
+            "% @tlatex: symbol alpha \\alpha",
+            "%% @tlatex: macro Sqrt/1 \\sqrt{#1}",
+            "\\tlatexpreset{greek}",
+            "\\tlatexsymbol{eps}{\\varepsilon}",
+            "\\tlatexmacro{Integral}{3}{%",
+            "    \\int_{#2}^{#3}   #1 % the integrand",
+            "    \\, dx}",
+            "\\tlatexmacro {Set} {1}",
+            "  {\\{ #1 \\}}",
+            "\\newcommand{\\pct}{\\%} \\tlatex@hook{x}{y}",
+            "\\tlatexmacro{Sum}{3}{\\sum_{#2}^{#3} #1}");
+        assertTrue(d.warnings().toString(), d.warnings().isEmpty());
+        assertTrue(d.styleUsesCommands());
+        assertEquals("\\alpha", d.symbolFor("alpha"));
+        assertEquals("\\Omega", d.symbolFor("Omega"));
+        assertEquals("\\varepsilon", d.symbolFor("eps"));
+        assertEquals("\\sqrt{#1}", d.macroFor("Sqrt", 1).template);
+        assertEquals("\\int_{#2}^{#3} #1 \\, dx", d.macroFor("Integral", 3).template);
+        assertEquals("\\{ #1 \\}", d.macroFor("Set", 1).template);
+        assertEquals("\\sum_{#2}^{#3} #1", d.macroFor("Sum", 3).template);
+    }
+
+    @Test
+    public void styleTemplateWithOnlyCommentDeclarationsNeedsNoCommandDefinitions() {
+        Directives d = parseStyle("% @tlatex: symbol alpha \\alpha", "\\providecommand{\\tlatexsymbol}[2]{}");
+        assertEquals("\\alpha", d.symbolFor("alpha"));
+        assertFalse(d.styleUsesCommands());
+    }
+
+    @Test
+    public void malformedStyleDeclarationsAreReportedWithTheirLine() {
+        Directives d = parseStyle(
+            "\\tlatexmacro{Norm}{1}{",          // 1-3 a valid template spanning lines
+            "  \\| #1",
+            "  \\|}",
+            "\\tlatexmacro{Frac}{2}{\\frac{#1}{#3}}", // 4 #3 > arity
+            "\\tlatexsymbol{beta}",             // 5 missing argument
+            "\\tlatexmacro{Sqrt}{x}{\\sqrt{#1}}", // 6 bad arity
+            "% @tlatex: frobnicate",            // 7 unknown directive
+            "\\tlatexsymbol{}{\\gamma}",        // 8 empty identifier
+            "\\tlatexpreset{klingon}");         // 9 unknown preset
+        List<String> w = d.warnings();
+        assertEquals(w.toString(), 6, w.size());
+        int[] lines = { 4, 5, 6, 7, 8, 9 };
+        for (int i = 0; i < w.size(); i++) {
+            assertTrue(w.get(i), w.get(i).startsWith("house.sty:" + lines[i] + ":"));
+        }
+        assertEquals("\\| #1 \\|", d.macroFor("Norm", 1).template);
+        assertNull(d.macroFor("Frac", 2));
+        assertNull(d.symbolFor("beta"));
+    }
+
+    @Test
+    public void specAndDirectivesFileOverrideTheStyleTemplateWithoutWarning() throws IOException {
+        Parameters.UserStyleFile = writeStyle(
+            "\\tlatexsymbol{alpha}{\\alpha}",
+            "\\tlatexsymbol{beta}{\\beta}",
+            "\\tlatexmacro{Sqrt}{1}{\\sqrt{#1}}",
+            "\\tlatexmacro{Abs}{1}{| #1 |}");
+        Path file = workDir.resolve("shared.tlatex");
+        TLA2TexTestSupport.writeFile(file, "@tlatex: macro Abs/1 \\vert #1 \\vert\n");
+        Parameters.DirectivesFile = file.toString();
+        String spec = String.join("\n",
+            "---- MODULE M ----",
+            "\\* @tlatex: symbol alpha \\aleph",
+            "\\* @tlatex: macro Sqrt/1 \\surd #1",
+            "\\* @tlatex: macro Sqrt/1 \\surd{#1}",
+            "x == 1",
+            "====",
+            "");
+        Directives.prepare(TLA2TexTestSupport.tokenize(spec), () -> spec.getBytes());
+        Directives d = Directives.active;
+        assertEquals("\\aleph", d.symbolFor("alpha"));
+        assertEquals("\\beta", d.symbolFor("beta"));
+        assertEquals("\\vert #1 \\vert", d.macroFor("Abs", 1).template);
+        assertEquals("\\surd{#1}", d.macroFor("Sqrt", 1).template);
+        // Only the spec's own redefinition of Sqrt warns.
+        assertEquals(d.warnings().toString(), 1, d.warnings().size());
+        assertTrue(d.warnings().get(0), d.warnings().get(0).startsWith("line 4:"));
+    }
+
+    @Test
+    public void styleTemplateTypesetsLikeTheEquivalentSpecDirectives() throws IOException {
+        String plain = String.join("\n",
+            "---- MODULE M ----",
+            "CONSTANT alpha",
+            "Sqrt(x) == x",
+            "y == Sqrt(alpha + 1)",
+            "====",
+            "");
+        String withDirectives = String.join("\n",
+            "---- MODULE M ----",
+            "\\* @tlatex: symbol alpha \\alpha",
+            "\\* @tlatex: macro Sqrt/1 \\sqrt{#1}",
+            "CONSTANT alpha",
+            "Sqrt(x) == x",
+            "y == Sqrt(alpha + 1)",
+            "====",
+            "");
+        String style = writeStyle("\\tlatexsymbol{alpha}{\\alpha}", "\\tlatexmacro{Sqrt}{1}{\\sqrt{#1}}");
+        String tex = texWithStyle(plain, style);
+        String expected = body(withDirectives);
+        assertTrue(expected, expected.contains("\\sqrt{"));
+        assertEquals(expected, TLA2TexTestSupport.documentBody(tex));
+        assertTrue(tex, tex.contains(String.join("\n", Directives.STYLE_COMMAND_DEFINITIONS)
+                                     + "\n\\usepackage{" + style + "}"));
+    }
+
+    @Test
+    public void styleTemplateWithoutCommandsKeepsThePreamble() throws IOException {
+        String spec = "---- MODULE M ----\nCONSTANT alpha\n====\n";
+        String plainStyle = texWithStyle(spec, writeStyle("\\newcommand{\\house}{}"));
+        String commentsOnly = texWithStyle(spec, writeStyle("% @tlatex: symbol alpha \\alpha"));
+        assertFalse(plainStyle, plainStyle.contains("tlatexsymbol"));
+        assertFalse(commentsOnly, commentsOnly.contains("tlatexsymbol"));
+        assertTrue(commentsOnly, TLA2TexTestSupport.documentBody(commentsOnly).contains("\\alpha"));
+    }
+
+    @Test
+    public void missingStyleFileIsSkipped() throws IOException {
+        String spec = "---- MODULE M ----\nCONSTANT alpha\n====\n";
+        String tex = texWithStyle(spec, workDir.resolve("elsewhere").toString());
+        assertTrue(Directives.active.isEmpty());
+        assertTrue(Directives.active.warnings().isEmpty());
+        assertTrue(tex, tex.contains("\\usepackage{"));
+    }
 }

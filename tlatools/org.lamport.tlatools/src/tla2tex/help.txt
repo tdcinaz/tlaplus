@@ -71,6 +71,8 @@ Options:
    -style file
      Causes TLATeX to use the specified LaTeX package instead of 
      adding its own style commands to the LaTeX files it produces.
+     The package may also declare symbols and macros, as the
+     directives below do; use -info for details.
 
    -tlaComment
      When determining if an ambiguous word in a comment is a symbol,

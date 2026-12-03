@@ -373,7 +373,11 @@ private static void InnerWriteAlignmentFile(Token[][] spec,
         CopyResourceFile(latexStyleReader, writer);
       }
     else
-      { writer.putLine("\\usepackage{" + Parameters.UserStyleFile + "}");
+      { if (Directives.active.styleUsesCommands())
+          { for (String definition : Directives.STYLE_COMMAND_DEFINITIONS)
+              { writer.putLine(definition); }
+          }
+        writer.putLine("\\usepackage{" + Parameters.UserStyleFile + "}");
       } ;
 
     writer.putLine("\\begin{document}");

@@ -3,11 +3,15 @@ package tla2tex;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Supplier;
 
 import util.ToolIO;
@@ -28,6 +32,13 @@ import util.ToolIO;
  * lines, with or without the leading {@code \*}, can also be given in a file
  * with the {@code -directives} option. Lines of other tools (for example
  * {@code @type:}) are left alone.
+ *
+ * <p>A style template given with {@code -style} can declare them too, so a
+ * spec needs no directives of its own: either as LaTeX comment lines
+ * ({@code % @tlatex: macro Sqrt/1 \sqrt{#1}}) or with the LaTeX commands
+ * {@code \tlatexsymbol{alpha}{\alpha}}, {@code \tlatexmacro{Sqrt}{1}{\sqrt{#1}}}
+ * and {@code \tlatexpreset{greek}}. The spec's directives and the
+ * {@code -directives} file override the style template's declarations.
  *
  * <p>The table in {@link #active} is the one the output stage uses.
  */
@@ -110,6 +121,11 @@ final class Directives
     private final Map<String, String> macroOrigins = new LinkedHashMap<>();
     private final List<String> warnings = new ArrayList<>();
 
+    /** Keys ("symbol alpha", "macro F/1") whose current definition comes from the style template. */
+    private final Set<String> styleKeys = new HashSet<>();
+    private boolean readingStyle;
+    private boolean styleUsesCommands;
+
     /** The TeX that identifier {@code ident} typesets as, or null. */
     String symbolFor(String ident)
     {
@@ -144,6 +160,16 @@ final class Directives
     boolean isEmpty()
     {
         return symbols.isEmpty() && presetSymbols.isEmpty() && macros.isEmpty();
+    }
+
+    /**
+     * True if the style template declares something with one of the
+     * {@link #STYLE_COMMANDS}, so the LaTeX output must make sure LaTeX
+     * knows those commands before it reads the style.
+     */
+    boolean styleUsesCommands()
+    {
+        return styleUsesCommands;
     }
 
     /** The warnings issued so far, without the "TLATeX warning: " prefix. */
@@ -236,8 +262,11 @@ final class Directives
             warn(where + ": `symbol' needs an identifier and its TeX, as in `symbol alpha \\alpha'");
             return;
         }
-        String ident = parts[0];
-        String tex = parts[1].trim();
+        addSymbol(parts[0], parts[1].trim(), where);
+    }
+
+    private void addSymbol(String ident, String tex, String where)
+    {
         if (!isIdentifier(ident))
         {
             warn(where + ": `" + ident + "' is not a TLA+ identifier; symbol ignored");
@@ -251,11 +280,11 @@ final class Directives
         String old = symbols.get(ident);
         if (old != null && !old.equals(tex))
         {
-            warn(where + ": symbol `" + ident + "' redefined (was `" + old + "' at "
-                 + symbolOrigins.get(ident) + ")");
+            redefined("symbol `" + ident + "'", "symbol " + ident, old, symbolOrigins.get(ident), where);
         }
         symbols.put(ident, tex);
         symbolOrigins.put(ident, where);
+        markLayer("symbol " + ident);
     }
 
     private void parseMacro(String rest, String where)
@@ -266,8 +295,12 @@ final class Directives
             warn(where + ": `macro' needs Name/arity and a template, as in `macro Sqrt/1 \\sqrt{#1}'");
             return;
         }
-        String head = parts[0];
-        String template = parts[1].trim();
+        addMacro(parts[0], parts[1].trim(), where);
+    }
+
+    /** Adds the macro {@code head} (Name/arity) with a non-empty {@code template}. */
+    private void addMacro(String head, String template, String where)
+    {
         int slash = head.lastIndexOf('/');
         if (slash <= 0 || !isIdentifier(head.substring(0, slash)))
         {
@@ -312,11 +345,43 @@ final class Directives
         Macro old = macros.get(key);
         if (old != null && !old.template.equals(template))
         {
-            warn(where + ": macro `" + key + "' redefined (was `" + old.template + "' at "
-                 + macroOrigins.get(key) + ")");
+            redefined("macro `" + key + "'", "macro " + key, old.template, macroOrigins.get(key), where);
         }
         macros.put(key, new Macro(name, arity, template));
         macroOrigins.put(key, where);
+        markLayer("macro " + key);
+    }
+
+    /**
+     * Reports a redefinition. Overriding a style-template declaration from
+     * the spec or the -directives file is intended, so it is only shown with
+     * -debug; any other redefinition is a warning.
+     */
+    private void redefined(String what, String key, String oldTeX, String oldWhere, String where)
+    {
+        String msg = where + ": " + what + " redefined (was `" + oldTeX + "' at " + oldWhere + ")";
+        if (!readingStyle && styleKeys.contains(key))
+        {
+            if (Parameters.Debug)
+            {
+                ToolIO.out.println("TLATeX: " + msg + ", overriding the style template");
+            }
+        } else
+        {
+            warn(msg);
+        }
+    }
+
+    /** Records whether the definition of {@code key} now comes from the style template. */
+    private void markLayer(String key)
+    {
+        if (readingStyle)
+        {
+            styleKeys.add(key);
+        } else
+        {
+            styleKeys.remove(key);
+        }
     }
 
     private void parsePreset(String rest, String where)
@@ -379,6 +444,305 @@ final class Directives
                 warn(where + ": not a " + PREFIX + " directive; line ignored");
             }
         }
+    }
+
+    // ------------------------------------------------------ style template
+
+    /**
+     * No-op definitions of the declaration commands. The LaTeX output puts
+     * them before the usepackage command of a style template that uses the
+     * commands, so the template need not define them; a template that is
+     * also used outside TLATeX should contain these lines itself.
+     */
+    static final String[] STYLE_COMMAND_DEFINITIONS = {
+        "\\providecommand{\\tlatexsymbol}[2]{}",
+        "\\providecommand{\\tlatexmacro}[3]{}",
+        "\\providecommand{\\tlatexpreset}[1]{}" };
+
+    /** Commands that define a command; a declaration command right after one is being defined, not used. */
+    private static final Set<String> DEFINERS = new HashSet<>(Arrays.asList(
+        "newcommand", "renewcommand", "providecommand", "DeclareRobustCommand", "def", "gdef",
+        "edef", "xdef", "let", "NewDocumentCommand", "RenewDocumentCommand",
+        "ProvideDocumentCommand", "DeclareDocumentCommand"));
+
+    /**
+     * Reads the declarations in the style template {@code fileName}. A file
+     * TLATeX cannot find (LaTeX may still find it, for example on TEXINPUTS)
+     * is skipped, with a note under -debug.
+     */
+    void readStyleFile(String fileName)
+    {
+        Path path = Paths.get(fileName);
+        if (!Files.isRegularFile(path))
+        {
+            if (Parameters.Debug)
+            {
+                ToolIO.out.println("TLATeX: style file " + fileName
+                                   + " not found; no declarations read from it");
+            }
+            return;
+        }
+        String text;
+        try
+        {
+            text = new String(Files.readAllBytes(path), StandardCharsets.UTF_8);
+        } catch (IOException e)
+        {
+            warn("could not read style file " + fileName + ": " + e.getMessage());
+            return;
+        }
+        parseStyle(text, fileName);
+    }
+
+    /**
+     * Parses the declarations in the text of a style template: comment lines
+     * {@code % @tlatex: ...} and the commands {@code \tlatexsymbol{id}{TeX}},
+     * {@code \tlatexmacro{Name}{arity}{template}} and {@code \tlatexpreset{name}}.
+     * Arguments are brace-matched, so a template may span lines; TeX comments
+     * in it are dropped and white space is collapsed to single spaces.
+     */
+    void parseStyle(String text, String fileName)
+    {
+        readingStyle = true;
+        try
+        {
+            scanStyle(text, fileName);
+        } finally
+        {
+            readingStyle = false;
+        }
+    }
+
+    private void scanStyle(String text, String fileName)
+    {
+        int n = text.length();
+        int line = 1;
+        int i = 0;
+        while (i < n)
+        {
+            char ch = text.charAt(i);
+            if (ch == '\n')
+            {
+                line++;
+                i++;
+            } else if (ch == '%')
+            {
+                int eol = text.indexOf('\n', i);
+                if (eol < 0)
+                {
+                    eol = n;
+                }
+                String body = styleCommentBody(text.substring(i, eol));
+                if (body != null)
+                {
+                    parse(body, fileName + ":" + line);
+                }
+                i = eol;
+            } else if (ch == '\\')
+            {
+                int j = i + 1;
+                while (j < n && isTeXLetter(text.charAt(j)))
+                {
+                    j++;
+                }
+                if (j == i + 1)
+                {
+                    // A control symbol such as \% or \{; a \ at the end of a line is left to the newline case.
+                    i = (j < n && text.charAt(j) != '\n') ? j + 1 : j;
+                    continue;
+                }
+                String name = text.substring(i + 1, j);
+                int nargs = name.equals("tlatexsymbol") ? 2 : name.equals("tlatexmacro") ? 3
+                            : name.equals("tlatexpreset") ? 1 : -1;
+                if (nargs < 0 || precededByDefiner(text, i))
+                {
+                    i = j;
+                    continue;
+                }
+                styleUsesCommands = true;
+                String where = fileName + ":" + line;
+                Groups g = readGroups(text, j, nargs);
+                if (g == null)
+                {
+                    warn(where + ": \\" + name + " needs " + nargs + " braced argument"
+                         + (nargs > 1 ? "s" : "") + "; ignored");
+                    i = j;
+                    continue;
+                }
+                declare(name, g.args, where);
+                line = line + g.newlines;
+                i = g.end;
+            } else
+            {
+                i++;
+            }
+        }
+    }
+
+    private void declare(String command, List<String> a, String where)
+    {
+        switch (command)
+        {
+        case "tlatexsymbol":
+            if (a.get(0).isEmpty() || a.get(1).isEmpty())
+            {
+                warn(where + ": \\tlatexsymbol needs an identifier and its TeX, as in "
+                     + "\\tlatexsymbol{alpha}{\\alpha}; ignored");
+            } else
+            {
+                addSymbol(a.get(0), a.get(1), where);
+            }
+            break;
+        case "tlatexmacro":
+            if (a.get(0).isEmpty() || a.get(2).isEmpty())
+            {
+                warn(where + ": \\tlatexmacro needs a name, an arity and a template, as in "
+                     + "\\tlatexmacro{Sqrt}{1}{\\sqrt{#1}}; ignored");
+            } else
+            {
+                addMacro(a.get(0) + "/" + a.get(1), a.get(2), where);
+            }
+            break;
+        default:
+            parsePreset(a.get(0), where);
+        }
+    }
+
+    /** If a comment ({@code %...}, to the end of its line) is a directive, its body; otherwise null. */
+    static String styleCommentBody(String comment)
+    {
+        int i = 0;
+        while (i < comment.length() && comment.charAt(i) == '%')
+        {
+            i++;
+        }
+        String s = comment.substring(i).trim();
+        return s.startsWith(PREFIX) ? s.substring(PREFIX.length()).trim() : null;
+    }
+
+    /** Letters of TeX control words in a package file, where @ is a letter. */
+    private static boolean isTeXLetter(char ch)
+    {
+        return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '@';
+    }
+
+    /** True if the control word starting at {@code pos} follows a definer, as in {@code \providecommand{\tlatexmacro}}. */
+    private static boolean precededByDefiner(String text, int pos)
+    {
+        int k = pos - 1;
+        while (k >= 0 && (Character.isWhitespace(text.charAt(k)) || text.charAt(k) == '{' || text.charAt(k) == '*'))
+        {
+            k--;
+        }
+        int end = k + 1;
+        while (k >= 0 && isTeXLetter(text.charAt(k)))
+        {
+            k--;
+        }
+        return k >= 0 && end > k + 1 && text.charAt(k) == '\\' && DEFINERS.contains(text.substring(k + 1, end));
+    }
+
+    /** The braced arguments of a command, where they end, and how many line ends they contain. */
+    private static final class Groups
+    {
+        final List<String> args = new ArrayList<>();
+        int end;
+        int newlines;
+    }
+
+    /**
+     * Reads {@code count} brace-delimited arguments starting at {@code pos},
+     * skipping white space and comments between them as TeX does; null if
+     * an argument is missing or unbalanced.
+     */
+    private static Groups readGroups(String text, int pos, int count)
+    {
+        Groups g = new Groups();
+        int n = text.length();
+        int i = pos;
+        for (int k = 0; k < count; k++)
+        {
+            while (i < n)
+            {
+                char ch = text.charAt(i);
+                if (ch == '%')
+                {
+                    while (i < n && text.charAt(i) != '\n')
+                    {
+                        i++;
+                    }
+                } else if (Character.isWhitespace(ch))
+                {
+                    if (ch == '\n')
+                    {
+                        g.newlines++;
+                    }
+                    i++;
+                } else
+                {
+                    break;
+                }
+            }
+            if (i >= n || text.charAt(i) != '{')
+            {
+                return null;
+            }
+            i++;
+            int depth = 1;
+            StringBuilder arg = new StringBuilder();
+            while (true)
+            {
+                if (i >= n)
+                {
+                    return null;
+                }
+                char ch = text.charAt(i);
+                if (ch == '\\' && i + 1 < n && text.charAt(i + 1) != '\n')
+                {
+                    arg.append(ch).append(text.charAt(i + 1));
+                    i = i + 2;
+                    continue;
+                }
+                if (ch == '%')
+                {
+                    // TeX drops the comment, its line end and the next line's leading blanks.
+                    while (i < n && text.charAt(i) != '\n')
+                    {
+                        i++;
+                    }
+                    if (i < n)
+                    {
+                        g.newlines++;
+                        i++;
+                    }
+                    while (i < n && (text.charAt(i) == ' ' || text.charAt(i) == '\t'))
+                    {
+                        i++;
+                    }
+                    continue;
+                }
+                if (ch == '\n')
+                {
+                    g.newlines++;
+                } else if (ch == '{')
+                {
+                    depth++;
+                } else if (ch == '}')
+                {
+                    depth--;
+                    if (depth == 0)
+                    {
+                        i++;
+                        break;
+                    }
+                }
+                arg.append(ch);
+                i++;
+            }
+            g.args.add(arg.toString().replaceAll("\\s+", " ").trim());
+        }
+        g.end = i;
+        return g;
     }
 
     // ------------------------------------------------------ spec processing
@@ -500,14 +864,20 @@ final class Directives
     }
 
     /**
-     * Reads the {@code -directives} file (if any) and the spec's directives
-     * into {@link #active}, finds the applications that macro directives
-     * typeset (reading the source from {@code source} only if there are
-     * macros), and returns the spec without its directive lines.
+     * Reads the {@code -style} file (if TLATeX can find it), the
+     * {@code -directives} file (if any) and the spec's directives into
+     * {@link #active}, in that order of increasing precedence, finds the
+     * applications that macro directives typeset (reading the source from
+     * {@code source} only if there are macros), and returns the spec without
+     * its directive lines.
      */
     static Token[][] prepare(Token[][] spec, Supplier<byte[]> source)
     {
         Directives d = new Directives();
+        if (!Parameters.UserStyleFile.equals(""))
+        {
+            d.readStyleFile(Parameters.UserStyleFile + ".sty");
+        }
         if (!Parameters.DirectivesFile.equals(""))
         {
             d.readFile(Parameters.DirectivesFile);
